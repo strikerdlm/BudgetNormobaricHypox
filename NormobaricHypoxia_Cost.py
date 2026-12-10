@@ -1,27 +1,15 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-"""
-Normobaric Hypoxia Training Budget Calculator with Physiological Parameters
-
-This script calculates the weekly and total costs associated with using Compressed Air, Nitrogen, and Oxygen
-gases for a normobaric hypoxia training program based on user inputs.
-It also calculates physiological parameters for an average adult at different altitudes.
+"""Estimate normobaric training gas consumption, capacity and purchases in COP.
 
 Author: Diego Malpica
-Date: 21-01-2025
-
-Assumptions:
-- The primary gas used is compressed air from the air tank (21% O₂, 78% N₂).
-- Nitrogen is added to the compressed air to simulate altitude (hypoxic conditions).
-- 100% Oxygen is provided during the recovery phase.
-- Physiological responses are based on average adult data and standard physiological models.
-- Standard gas cylinder sizes: Type T (50L), Type K (45L), Type G (50L) at 200 bar pressure.
 """
 
-import sys
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from math import ceil
 
-# Default values for all calculations
+
+GASES = ("air", "nitrogen", "oxygen")
 DEFAULTS = {
     "students_per_week": 20,
     "weeks": 26,
@@ -32,347 +20,304 @@ DEFAULTS = {
     "price_oxygen": 19654,
     "contingency_percentage": 0.10,
     "altitude_ft": 25000,
-    # Standard gas cylinder volumes (m3) at 200 bar
-    "air_cylinder_volume": 10,  # Type T (50L)
-    "nitrogen_cylinder_volume": 9,  # Type K (45L)
-    "oxygen_cylinder_volume": 10,  # Type G (50L)
+    "air_cylinder_volume": 10,
+    "nitrogen_cylinder_volume": 9,
+    "oxygen_cylinder_volume": 10,
 }
 
-def get_user_input(prompt: str, default_value=None, value_type=float):
-    """
-    Prompt the user to enter a value, allowing for a default if no input is given.
-    
-    Parameters:
-    - prompt: The prompt text to display to the user.
-    - default_value: Default value if the user presses Enter.
-    - value_type: The expected type of the input value (float, int).
-    
-    Returns:
-    - The user input value, converted to the appropriate type.
-    """
-    while True:
+
+def _quantity(value, label, *, positive=False):
+    """Keep finite decimal inputs exact through inventory division and pricing."""
+    if isinstance(value, Fraction):
+        number = value
+    else:
         try:
-            value = input(prompt).strip()
-            if value == '':
-                return default_value
-            return value_type(value)
-        except ValueError:
-            print(f"Invalid input. Please enter a valid {value_type.__name__}.")
+            decimal = Decimal(str(value))
+        except (ValueError, InvalidOperation):
+            raise ValueError(f"{label} must be numeric") from None
+        if not decimal.is_finite():
+            raise ValueError(f"{label} must be finite")
+        number = Fraction(decimal)
+    if number < 0 or (positive and not number):
+        raise ValueError(f"{label} must be {'positive' if positive else 'nonnegative'}")
+    return number
 
-def calculate_physiological_parameters(altitude_ft: float) -> dict:
-    """
-    Calculate physiological parameters for an average adult at a given altitude.
 
-    Parameters:
-    - altitude_ft: Altitude in feet.
+def _count(value, label):
+    number = _quantity(value, label)
+    if number.denominator != 1:
+        raise ValueError(f"{label} must be a whole number")
+    return int(number)
 
-    Returns:
-    - Dictionary containing physiological parameters.
-    """
-    # Constants
-    SEA_LEVEL_PRESSURE = 760  # mmHg
-    AVG_VENTILATION_RATE_SL = 6  # L/min at sea level (resting)
-    AVG_HEART_RATE_SL = 70  # bpm at sea level (resting)
 
-    # Calculate atmospheric pressure at altitude
-    altitude_m = altitude_ft * 0.3048  # Convert feet to meters
-    pressure_at_altitude = SEA_LEVEL_PRESSURE * (1 - (2.25577e-5 * altitude_m)) ** 5.25588  # Barometric formula
+def _gas_values(values, label, *, positive=False):
+    if set(values) != set(GASES):
+        raise ValueError(f"{label} requires air, nitrogen and oxygen")
+    return {g: _quantity(values[g], f"{g} {label}", positive=positive) for g in GASES}
 
-    # Calculate inspired oxygen partial pressure (PiO2)
-    FiO2 = 0.2095  # Fraction of inspired oxygen in dry air
-    PiO2 = (pressure_at_altitude - 47) * FiO2  # Subtract water vapor pressure (47 mmHg)
 
-    # Estimate arterial oxygen saturation (SaO2)
-    PaO2 = PiO2 - 5  # Approximate alveolar-arterial gradient
-    SaO2 = 100 * (PaO2 ** 3) / (PaO2 ** 3 + 150 ** 3)
+def _demand(values):
+    draw = _gas_values(values, "m³/session")
+    if not any(draw.values()):
+        raise ValueError("At least one gas must have positive per-session consumption")
+    return draw
 
-    # Adjust ventilation rate based on hypoxic ventilatory response
-    altitude_above_1500_m = max(0, altitude_m - 1500)
-    ventilation_increase_factor = (altitude_above_1500_m / 1000)  # 100% increase per 1,000 m
-    ventilation_rate = AVG_VENTILATION_RATE_SL * (1 + ventilation_increase_factor)
-    ventilation_rate = min(ventilation_rate, 60)  # Cap ventilation rate to avoid unrealistic values
 
-    # Adjust heart rate based on hypoxia
-    altitude_above_1000_m = max(0, altitude_m - 1000)
-    heart_rate_increase = altitude_above_1000_m / 100
-    heart_rate = AVG_HEART_RATE_SL + heart_rate_increase
+def _altitude_model(altitude_ft):
+    feet = _quantity(altitude_ft, "simulated altitude (ft)")
+    metres = feet * Fraction("0.3048")
+    flow = min(60, 6 * (1 + max(0, metres - 1500) / Fraction(1000)))
+    return feet, metres, flow
 
+
+def calculate_planning_parameters(altitude_ft):
+    """Return the equivalent altitude and the historical budget flow assumption."""
+    feet, metres, flow = _altitude_model(altitude_ft)
+    pressure = None
+    if metres <= 11000:
+        pressure = 760 * (1 - 2.25577e-5 * float(metres)) ** 5.25588
     return {
-        "altitude_ft": altitude_ft,
-        "altitude_m": altitude_m,
-        "pressure_at_altitude_mmHg": pressure_at_altitude,
-        "PaO2_mmHg": PaO2,
-        "SaO2_percent": SaO2,
-        "ventilation_rate_L_per_min": ventilation_rate,
-        "heart_rate_bpm": heart_rate
+        "altitude_ft": float(feet), "altitude_m": float(metres),
+        "pressure_at_altitude_mmHg": pressure, "ventilation_rate_L_per_min": float(flow),
     }
 
-def calculate_gas_consumption(sessions_per_week: int, weeks: int, session_duration_minutes: float, ventilation_rate: float, recovery_duration_minutes: float, price_air: float, price_nitrogen: float, price_oxygen: float, contingency_percentage: float = 0.10) -> dict:
-    """
-    Calculate gas consumption and costs for the training program.
-    
-    Parameters:
-    - sessions_per_week: Number of sessions per week.
-    - weeks: Number of weeks.
-    - session_duration_minutes: Duration of each session in minutes.
-    - ventilation_rate: Ventilation rate in L/min.
-    - recovery_duration_minutes: Duration of recovery in minutes.
-    - price_air: Price of compressed air per m3.
-    - price_nitrogen: Price of nitrogen per m3.
-    - price_oxygen: Price of oxygen per m3.
-    - contingency_percentage: Additional cost contingency.
-    
-    Returns:
-    - Dictionary with consumption and cost details.
-    """
-    # Calculate per-session consumption in m3
-    air_consumed_per_session = (ventilation_rate * session_duration_minutes) / 1000  # Convert to m3
-    nitrogen_consumed_per_session = air_consumed_per_session * 0.05  # Additional nitrogen
-    oxygen_consumed_per_session = (ventilation_rate * recovery_duration_minutes) / 1000  # During recovery
 
-    # Weekly consumption
-    weekly_air_consumption = air_consumed_per_session * sessions_per_week
-    weekly_nitrogen_consumption = nitrogen_consumed_per_session * sessions_per_week
-    weekly_oxygen_consumption = oxygen_consumed_per_session * sessions_per_week
+def calculate_physiological_parameters(altitude_ft):
+    """Compatibility API. Individual physiological predictions are unavailable."""
+    return dict(calculate_planning_parameters(altitude_ft),
+                PaO2_mmHg=None, SaO2_percent=None, heart_rate_bpm=None)
 
-    # Total consumption over training period
-    total_air_consumption = weekly_air_consumption * weeks
-    total_nitrogen_consumption = weekly_nitrogen_consumption * weeks
-    total_oxygen_consumption = weekly_oxygen_consumption * weeks
 
-    # Costs
-    total_cost_air = total_air_consumption * price_air
-    total_cost_nitrogen = total_nitrogen_consumption * price_nitrogen
-    total_cost_oxygen = total_oxygen_consumption * price_oxygen
+def modeled_session_draw(session_duration_minutes, ventilation_rate, recovery_duration_minutes):
+    """Return free-gas m³ per student-session using the source budget allowances."""
+    flow = _quantity(ventilation_rate, "modeled flow (L/min)", positive=True)
+    exposure = _quantity(session_duration_minutes, "exposure minutes", positive=True)
+    recovery = _quantity(recovery_duration_minutes, "recovery minutes")
+    air = flow * exposure / 1000
+    return {"air": air, "nitrogen": air / 20, "oxygen": flow * recovery / 1000}
 
-    total_cost = total_cost_air + total_cost_nitrogen + total_cost_oxygen
-    total_cost_with_contingency = total_cost * (1 + contingency_percentage)
 
+def consumption_from_draw(draw, sessions_per_week, weeks, prices_cop_m3, contingency_percentage=0.10):
+    """Value consumed gas. Draw is m³/session and contingency is a fraction."""
+    draw = _demand(draw)
+    prices = _gas_values(prices_cop_m3, "price (COP/m³)")
+    sessions = _count(sessions_per_week, "sessions/week")
+    weeks = _count(weeks, "weeks")
+    allowance = _quantity(contingency_percentage, "cost contingency fraction")
+    result = {}
+    weekly_cost = Fraction(0)
+    for gas in GASES:
+        weekly_volume = draw[gas] * sessions
+        program_volume = weekly_volume * weeks
+        weekly_cost += weekly_volume * prices[gas]
+        result[f"weekly_{gas}_consumption_m3"] = float(weekly_volume)
+        result[f"total_{gas}_consumption_m3"] = float(program_volume)
+        result[f"total_cost_{gas}_COP"] = float(program_volume * prices[gas])
+    total = weekly_cost * weeks
+    result.update(weekly_cost_COP=float(weekly_cost), total_cost_COP=float(total),
+                  total_cost_with_contingency_COP=float(total * (1 + allowance)))
+    return result
+
+
+def calculate_gas_consumption(sessions_per_week, weeks, session_duration_minutes, ventilation_rate,
+                              recovery_duration_minutes, price_air, price_nitrogen, price_oxygen,
+                              contingency_percentage=0.10):
+    """Original program-budget API with its existing arguments, units and result keys."""
+    draw = modeled_session_draw(session_duration_minutes, ventilation_rate, recovery_duration_minutes)
+    return consumption_from_draw(draw, sessions_per_week, weeks,
+                                 {"air": price_air, "nitrogen": price_nitrogen, "oxygen": price_oxygen},
+                                 contingency_percentage)
+
+
+def capacity_from_draw(draw, stock_m3):
+    """Count whole student-sessions. An unused gas has no individual capacity limit."""
+    draw = _demand(draw)
+    stock = _gas_values(stock_m3, "usable opening stock (m³)")
+    limits = {g: stock[g] // draw[g] for g in GASES if draw[g]}
+    capacity = min(limits.values())
+    result = {"max_students_total": capacity,
+              "limiting_gases": [g for g, n in limits.items() if n == capacity]}
+    for gas in GASES:
+        result[f"max_students_{gas}"] = limits.get(gas)
+        result[f"{gas}_per_session_m3"] = float(draw[gas])
+    return result
+
+
+def calculate_student_capacity(air_cylinder_volume, nitrogen_cylinder_volume, oxygen_cylinder_volume,
+                               session_duration_minutes, ventilation_rate, recovery_duration_minutes):
+    """Original cylinder-capacity API. Volumes are usable free gas in m³."""
+    draw = modeled_session_draw(session_duration_minutes, ventilation_rate, recovery_duration_minutes)
+    return capacity_from_draw(draw, {"air": air_cylinder_volume, "nitrogen": nitrogen_cylinder_volume,
+                                    "oxygen": oxygen_cylinder_volume})
+
+
+def calculate_refill_budget(draw, program_sessions, stock_m3, refill_m3, quotes_cop, contingency_percentage=0.10):
+    """Budget additional whole refills after usable opening inventory, with carry-forward."""
+    draw = _demand(draw)
+    sessions = _count(program_sessions, "program sessions")
+    stock = _gas_values(stock_m3, "usable opening stock (m³)")
+    sizes = _gas_values(refill_m3, "usable m³ per refill", positive=True)
+    quotes = _gas_values(quotes_cop, "quoted COP per refill")
+    allowance = _quantity(contingency_percentage, "cost contingency fraction")
+    result = {}
+    cost = Fraction(0)
+    for gas in GASES:
+        shortfall = max(0, draw[gas] * sessions - stock[gas])
+        fills = ceil(shortfall / sizes[gas])
+        result[f"{gas}_refills"] = fills
+        result[f"{gas}_purchase_COP"] = float(fills * quotes[gas])
+        cost += fills * quotes[gas]
+    result.update(purchase_cost_COP=float(cost), purchase_with_contingency_COP=float(cost * (1 + allowance)))
+    return result
+
+
+def get_user_input(prompt, default_value=None, value_type=float, *, positive=False):
+    while True:
+        raw = input(prompt).strip()
+        if not raw and default_value is not None:
+            return default_value
+        try:
+            value = value_type(raw)
+            _quantity(value, "value", positive=positive)
+            return value
+        except (ValueError, InvalidOperation) as exc:
+            print(f"Invalid input ({exc}). Try again.")
+
+
+def _ask(label, default=None, value_type=Decimal, *, positive=False):
+    suffix = "" if default is None else f" [{default}]"
+    return get_user_input(f"{label}{suffix}: ", default, value_type, positive=positive)
+
+
+def get_basic_inputs():
     return {
-        "weekly_air_consumption_m3": weekly_air_consumption,
-        "weekly_nitrogen_consumption_m3": weekly_nitrogen_consumption,
-        "weekly_oxygen_consumption_m3": weekly_oxygen_consumption,
-        "total_air_consumption_m3": total_air_consumption,
-        "total_nitrogen_consumption_m3": total_nitrogen_consumption,
-        "total_oxygen_consumption_m3": total_oxygen_consumption,
-        "total_cost_air_COP": total_cost_air,
-        "total_cost_nitrogen_COP": total_cost_nitrogen,
-        "total_cost_oxygen_COP": total_cost_oxygen,
-        "total_cost_COP": total_cost,
-        "total_cost_with_contingency_COP": total_cost_with_contingency
+        "session_duration_minutes": _ask("Exposure minutes excluding recovery", DEFAULTS["session_duration_minutes"], positive=True),
+        "recovery_duration_minutes": _ask("Separate recovery minutes", DEFAULTS["recovery_duration_minutes"]),
+        "altitude_ft": _ask("Simulated altitude (ft)", DEFAULTS["altitude_ft"]),
     }
 
-def calculate_student_capacity(air_cylinder_volume: float, nitrogen_cylinder_volume: float, oxygen_cylinder_volume: float, 
-                            session_duration_minutes: float, ventilation_rate: float, recovery_duration_minutes: float) -> dict:
-    """
-    Calculate how many students can be trained with given gas cylinder volumes.
-    
-    Parameters:
-    - air_cylinder_volume: Volume of compressed air cylinder in m3
-    - nitrogen_cylinder_volume: Volume of nitrogen cylinder in m3
-    - oxygen_cylinder_volume: Volume of oxygen cylinder in m3
-    - session_duration_minutes: Duration of each session in minutes
-    - ventilation_rate: Ventilation rate in L/min
-    - recovery_duration_minutes: Duration of recovery in minutes
-    
-    Returns:
-    - Dictionary with capacity details
-    """
-    # Calculate consumption per student session
-    air_per_session = (ventilation_rate * session_duration_minutes) / 1000  # m3
-    nitrogen_per_session = air_per_session * 0.05  # m3
-    oxygen_per_session = (ventilation_rate * recovery_duration_minutes) / 1000  # m3
-    
-    # Calculate maximum students for each gas type
-    max_students_air = int(air_cylinder_volume / air_per_session)
-    max_students_nitrogen = int(nitrogen_cylinder_volume / nitrogen_per_session)
-    max_students_oxygen = int(oxygen_cylinder_volume / oxygen_per_session)
-    
-    # The limiting factor will be the minimum of all three
-    max_students = min(max_students_air, max_students_nitrogen, max_students_oxygen)
-    
-    return {
-        "max_students_total": max_students,
-        "max_students_air": max_students_air,
-        "max_students_nitrogen": max_students_nitrogen,
-        "max_students_oxygen": max_students_oxygen,
-        "air_per_session_m3": air_per_session,
-        "nitrogen_per_session_m3": nitrogen_per_session,
-        "oxygen_per_session_m3": oxygen_per_session
-    }
 
-def display_menu():
-    """
-    Display the main menu options.
-    """
-    print("\n=== Normobaric Hypoxia Training Calculator Menu ===")
-    print("1. Calculate Physiological Parameters")
-    print("2. Calculate Gas Consumption and Costs")
-    print("3. Calculate Training Capacity from Cylinder Volumes")
-    print("4. Run All Calculations")
-    print("5. Exit")
-    print("===============================================")
+def _modeled_draw(inputs):
+    _, _, flow = _altitude_model(inputs["altitude_ft"])
+    print(f"Budget model: {float(flow):g} L/min during exposure and recovery. Nitrogen allowance = 5% of air volume.")
+    return modeled_session_draw(inputs["session_duration_minutes"], flow, inputs["recovery_duration_minutes"])
 
-def get_basic_inputs() -> dict:
-    """
-    Get the basic inputs needed for most calculations.
-    """
-    inputs = {}
-    inputs["session_duration_minutes"] = get_user_input(
-        f"Enter the duration of each session in minutes (default is {DEFAULTS['session_duration_minutes']}): ", 
-        DEFAULTS['session_duration_minutes']
-    )
-    inputs["recovery_duration_minutes"] = get_user_input(
-        f"Enter the recovery duration in minutes (default is {DEFAULTS['recovery_duration_minutes']}): ", 
-        DEFAULTS['recovery_duration_minutes']
-    )
-    inputs["altitude_ft"] = get_user_input(
-        f"Enter the simulated altitude in feet (default is {DEFAULTS['altitude_ft']} ft): ", 
-        DEFAULTS['altitude_ft']
-    )
-    return inputs
 
-def run_physiological_calculation():
-    """
-    Run only the physiological parameters calculation.
-    """
-    inputs = get_basic_inputs()
-    physio_params = calculate_physiological_parameters(inputs["altitude_ft"])
-    
-    print("\n=== Physiological Parameters ===\n")
-    for key, value in physio_params.items():
+def _display(title, values):
+    print(f"\n{title}")
+    for key, value in values.items():
         if isinstance(value, float):
-            print(f"{key.replace('_', ' ').title()}: {value:.2f}")
-        else:
-            print(f"{key.replace('_', ' ').title()}: {value}")
-    return physio_params
+            value = f"{value:,.2f}" if key.endswith("COP") else f"{value:.10g}"
+        elif value is None:
+            value = "unused gas" if key.startswith("max_students_") else "outside the pressure model range"
+        elif isinstance(value, list):
+            value = ", ".join(value)
+        print(f"  {key.replace('_', ' ')}: {value}")
 
-def run_consumption_calculation():
-    """
-    Run only the gas consumption and cost calculation.
-    """
-    inputs = get_basic_inputs()
-    students_per_week = get_user_input(
-        f"Enter the number of students per week (default is {DEFAULTS['students_per_week']}): ", 
-        DEFAULTS['students_per_week'], 
-        int
-    )
-    weeks = get_user_input(
-        f"Enter the number of weeks for the training program (default is {DEFAULTS['weeks']}): ", 
-        DEFAULTS['weeks'], 
-        int
-    )
-    
-    # Get gas prices
-    price_air = get_user_input(
-        f"Enter the price of Compressed Air per m3 in COP (default is {DEFAULTS['price_air']}): ", 
-        DEFAULTS['price_air']
-    )
-    price_nitrogen = get_user_input(
-        f"Enter the price of Nitrogen per m3 in COP (default is {DEFAULTS['price_nitrogen']}): ", 
-        DEFAULTS['price_nitrogen']
-    )
-    price_oxygen = get_user_input(
-        f"Enter the price of Oxygen per m3 in COP (default is {DEFAULTS['price_oxygen']}): ", 
-        DEFAULTS['price_oxygen']
-    )
-    contingency_percentage = get_user_input(
-        f"Enter the contingency percentage as a decimal (default is {DEFAULTS['contingency_percentage']}): ", 
-        DEFAULTS['contingency_percentage']
-    )
-    
-    physio_params = calculate_physiological_parameters(inputs["altitude_ft"])
-    ventilation_rate = physio_params['ventilation_rate_L_per_min']
-    
-    results = calculate_gas_consumption(
-        students_per_week, weeks, inputs["session_duration_minutes"], ventilation_rate,
-        inputs["recovery_duration_minutes"], price_air, price_nitrogen, price_oxygen, contingency_percentage
-    )
-    
-    print("\n=== Budget Summary ===\n")
-    for key, value in results.items():
-        if isinstance(value, float):
-            print(f"{key.replace('_', ' ').title()}: {value:.2f}")
-        else:
-            print(f"{key.replace('_', ' ').title()}: {value}")
-    return results
 
-def run_capacity_calculation():
-    """
-    Run only the cylinder capacity calculation.
-    """
-    inputs = get_basic_inputs()
-    print("\n=== Gas Cylinder Configuration ===")
-    print("Standard cylinder sizes: Type T (50L), Type K (45L), Type G (50L) at 200 bar pressure")
-    
-    air_cylinder_volume = get_user_input(
-        f"Enter the Compressed Air cylinder volume in m3 (default is {DEFAULTS['air_cylinder_volume']}): ", 
-        DEFAULTS['air_cylinder_volume']
-    )
-    nitrogen_cylinder_volume = get_user_input(
-        f"Enter the Nitrogen cylinder volume in m3 (default is {DEFAULTS['nitrogen_cylinder_volume']}): ", 
-        DEFAULTS['nitrogen_cylinder_volume']
-    )
-    oxygen_cylinder_volume = get_user_input(
-        f"Enter the Oxygen cylinder volume in m3 (default is {DEFAULTS['oxygen_cylinder_volume']}): ", 
-        DEFAULTS['oxygen_cylinder_volume']
-    )
-    
-    physio_params = calculate_physiological_parameters(inputs["altitude_ft"])
-    ventilation_rate = physio_params['ventilation_rate_L_per_min']
-    
-    capacity_results = calculate_student_capacity(
-        air_cylinder_volume, nitrogen_cylinder_volume, oxygen_cylinder_volume,
-        inputs["session_duration_minutes"], ventilation_rate, inputs["recovery_duration_minutes"]
-    )
-    
-    print("\n=== Cylinder Capacity Analysis ===\n")
-    for key, value in capacity_results.items():
-        if isinstance(value, float):
-            print(f"{key.replace('_', ' ').title()}: {value:.2f}")
-        else:
-            print(f"{key.replace('_', ' ').title()}: {value}")
-    return capacity_results
+def run_physiological_calculation(inputs=None):
+    altitude = _ask("Simulated altitude (ft)", DEFAULTS["altitude_ft"]) if inputs is None else inputs["altitude_ft"]
+    result = calculate_physiological_parameters(altitude)
+    _display("Altitude model for budgeting", {
+        "equivalent altitude (ft)": result["altitude_ft"],
+        "equivalent altitude (m)": result["altitude_m"],
+        "reference atmospheric pressure at equivalent altitude (mmHg)": result["pressure_at_altitude_mmHg"],
+        "assumed budget flow (L/min)": result["ventilation_rate_L_per_min"],
+    })
+    return result
+
+
+def _schedule():
+    return (_ask("Student-sessions per week", DEFAULTS["students_per_week"], int),
+            _ask("Weeks", DEFAULTS["weeks"], int))
+
+
+def _allowance():
+    return _ask("Cost contingency fraction (0.10 = 10%)", DEFAULTS["contingency_percentage"])
+
+
+def _inventory():
+    return {g: _ask(f"Usable {g} on hand (free-gas m³)", DEFAULTS[f"{g}_cylinder_volume"]) for g in GASES}
+
+
+def run_consumption_calculation(draw=None):
+    if draw is None:
+        draw = _modeled_draw(get_basic_inputs())
+    sessions, weeks = _schedule()
+    prices = {g: _ask(f"{g.capitalize()} price (COP/m³)", DEFAULTS[f"price_{g}"]) for g in GASES}
+    result = consumption_from_draw(draw, sessions, weeks, prices, _allowance())
+    _display("Consumed gas and its value in COP", result)
+    return result
+
+
+def run_capacity_calculation(draw=None):
+    if draw is None:
+        draw = _modeled_draw(get_basic_inputs())
+    result = capacity_from_draw(draw, _inventory())
+    _display("Capacity in complete student-sessions", result)
+    return result
+
 
 def run_all_calculations():
-    """
-    Run all calculations in sequence.
-    """
-    physio_params = run_physiological_calculation()
-    consumption_results = run_consumption_calculation()
-    capacity_results = run_capacity_calculation()
-    return physio_params, consumption_results, capacity_results
+    inputs = get_basic_inputs()
+    parameters = run_physiological_calculation(inputs)
+    draw = _modeled_draw(inputs)
+    return parameters, run_consumption_calculation(draw), run_capacity_calculation(draw)
+
+
+def run_inventory_budget():
+    mode = _ask("Demand basis (1 = measured m³ per student-session, 2 = budget model)", 1, int)
+    if mode == 1:
+        draw = _demand({g: _ask(f"Measured {g} per student-session (m³)") for g in GASES})
+    elif mode == 2:
+        draw = _modeled_draw(get_basic_inputs())
+    else:
+        raise ValueError("Select demand basis 1 or 2")
+    sessions, weeks = _schedule()
+    stock = _inventory()
+    allowance = _allowance()
+    prices = {g: _ask(f"{g.capitalize()} price (COP/m³)", DEFAULTS[f"price_{g}"]) for g in GASES}
+    _display("Consumed gas and its value in COP", consumption_from_draw(draw, sessions, weeks, prices, allowance))
+    _display("Capacity from opening stock", capacity_from_draw(draw, stock))
+    if input("Include a whole-refill purchase quote? [y/N]: ").strip().lower() in ("y", "yes"):
+        sizes = {g: _ask(f"Usable {g} per refill (free-gas m³)", DEFAULTS[f"{g}_cylinder_volume"], positive=True)
+                 for g in GASES}
+        quotes = {g: _ask(f"Supplier quote for one {g} refill (COP)") for g in GASES}
+        _display("Additional whole-refill purchases in COP",
+                 calculate_refill_budget(draw, sessions * weeks, stock, sizes, quotes, allowance))
+
+
+def display_menu():
+    print("\n=== Normobaric Hypoxia Training Budget Calculator ===")
+    print("1. Show reference altitude pressure and assumed budget flow")
+    print("2. Calculate modeled gas consumption and cost")
+    print("3. Calculate modeled session capacity from stock")
+    print("4. Run all historical budget calculations for one scenario")
+    print("5. Exit")
+    print("6. Budget from inventory, measured or modeled draw, and optional refill quotes")
+
 
 def main():
-    """
-    Main function to execute the Budget Calculator with menu system.
-    """
-    print("=== Normobaric Hypoxia Training Budget Calculator ===")
-    print("= by Diego Malpica =\n")
-    
+    print("Normobaric Hypoxia Training Budget Calculator by Diego Malpica")
+    actions = {1: run_physiological_calculation, 2: run_consumption_calculation,
+               3: run_capacity_calculation, 4: run_all_calculations, 6: run_inventory_budget}
     while True:
         display_menu()
-        choice = get_user_input("Enter your choice (1-5): ", 1, int)
-        
-        if choice == 1:
-            run_physiological_calculation()
-        elif choice == 2:
-            run_consumption_calculation()
-        elif choice == 3:
-            run_capacity_calculation()
-        elif choice == 4:
-            run_all_calculations()
-        elif choice == 5:
-            print("\nThank you for using the calculator. Goodbye!")
-            sys.exit(0)
+        choice = _ask("Choice", 1, int)
+        if choice == 5:
+            return
+        if choice in actions:
+            try:
+                actions[choice]()
+            except ValueError as exc:
+                print(f"Invalid scenario: {exc}")
         else:
-            print("\nInvalid choice. Please select a number between 1 and 5.")
-        
+            print("Select a listed menu option.")
         input("\nPress Enter to continue...")
+
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\nCalculation interrupted by user.")
-        sys.exit(0)
+        print("\nCalculation interrupted.")
